@@ -1,5 +1,7 @@
 """
 Tool to execute SQL queries against a Trino cluster in Cloudera Data Warehouse.
+
+Created by Ravi.
 """
 
 from pydantic import BaseModel, Field
