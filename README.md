@@ -9,7 +9,7 @@ A **Cloudera AI Studio** tool that lets an AI agent execute SQL queries against 
 
 | File | Purpose |
 |------|---------|
-| `tool.py` | The Studio tool — `UserParameters` + `ExecuteSQLTool` |
+| `tool.py` | The Studio tool — `UserParameters`, `ToolParameters`, `run_tool()` |
 | `requirements.txt` | Python dependencies |
 | `test_tool.py` | pytest suite (no live cluster needed) |
 
@@ -17,18 +17,25 @@ A **Cloudera AI Studio** tool that lets an AI agent execute SQL queries against 
 
 ## Registering the tool in Cloudera AI Studio
 
-1. **Create a new Tool** in AI Studio → Tools → New Tool.
-2. Point the tool at this repository (GitHub URL or uploaded ZIP).
-3. Set the **entry point** to `tool.py` and the **tool class** to `ExecuteSQLTool`.
-4. Fill in the **User Parameters** (see below).
-5. Save and publish.
+1. Open **AI Studio → Tool Catalog → New Tool**.
+2. Give the tool a name (e.g. *Trino Tool*) and point it at this repository.
+3. AI Studio will detect `tool.py` automatically.  The entrypoint is the
+   `run_tool(config, args)` function; Studio calls it via the `__main__` block
+   using `--user-params` and `--tool-params` JSON arguments.
+4. Fill in the **User Parameters** (see table below) — these are stored once
+   per tool registration and are never passed by the agent at query time.
+5. Save and publish.  The agent will see `ToolParameters` fields as the
+   callable interface.
 
-> AI Studio discovers the tool because `ExecuteSQLTool` extends `StudioBaseTool`,
-> which is the alias `from pydantic import BaseModel as StudioBaseTool`.
+> **How Studio discovers the tool:** it looks for a `UserParameters(BaseModel)`,
+> a `ToolParameters(BaseModel)`, a `run_tool(config, args) -> dict` function,
+> and an `OUTPUT_KEY` constant in `tool.py`.  Keep all four present.
 
 ---
 
 ## UserParameters reference
+
+These are set by the administrator when registering the tool.
 
 | Parameter | Type | Required | Default | Description |
 |-----------|------|----------|---------|-------------|
@@ -41,25 +48,51 @@ A **Cloudera AI Studio** tool that lets an AI agent execute SQL queries against 
 | `schema` | string | no | `default` | Default schema / database |
 | `verify_ssl` | boolean | no | `true` | Verify TLS certificate; set `false` for self-signed certs |
 
-### ToolParameters (per-query)
+## ToolParameters reference
 
-| Parameter | Type | Default | Description |
-|-----------|------|---------|-------------|
-| `query` | string | — | SQL to execute |
-| `row_limit` | integer | `500` | Maximum rows returned |
-| `query_timeout_seconds` | integer | `120` | Execution timeout |
+These are passed by the AI agent on every query call.
+
+| Parameter | Type | Required | Default | Description |
+|-----------|------|----------|---------|-------------|
+| `query` | string | yes | — | SQL query to execute |
+| `row_limit` | integer | no | `500` | Maximum rows returned |
+| `query_timeout_seconds` | integer | no | `120` | Execution timeout in seconds |
+
+---
+
+## Return value
+
+`run_tool` returns a `dict` that Studio serialises as JSON via `OUTPUT_KEY = "tool_output"`:
+
+```json
+{
+  "columns": ["id", "name"],
+  "rows": [[1, "Alice"], [2, "Bob"]],
+  "formatted": "Query Results:\nid\tname\n1\tAlice\n2\tBob",
+  "truncated": false
+}
+```
+
+On failure the dict contains a single `"error"` key with a redacted message
+(the workload password is never exposed).
+
+DDL / DML statements (no result set) return:
+```json
+{
+  "columns": [], "rows": [], "truncated": false,
+  "formatted": "Query executed successfully (no rows returned)."
+}
+```
 
 ---
 
 ## Behaviour notes
 
-* **DDL / DML** (CREATE, INSERT, DROP, …) — `cursor.description` is `None`; the tool
-  returns `"Query executed successfully (no rows returned)."` instead of crashing.
-* **Row limit** — `fetchmany(row_limit)` caps the result set.  A truncation notice is
-  appended when the limit is hit.
 * **Retry** — transient HTTP 503/504 responses are retried up to 3 times with
-  exponential backoff (2 s, 4 s).
-* **Password redaction** — the workload password is never echoed back in error messages.
+  exponential backoff (2 s, 4 s).  Non-retryable errors fail immediately.
+* **Row limit** — `fetchmany(row_limit)` caps the result set.  `truncated: true`
+  and a notice are added when the limit is hit.
+* **Password redaction** — the workload password is scrubbed from all error strings.
 * **Connection cleanup** — the connection is always closed in a `finally` block.
 
 ---
@@ -67,16 +100,18 @@ A **Cloudera AI Studio** tool that lets an AI agent execute SQL queries against 
 ## Sample agent prompt
 
 ```
-You are a data analyst assistant with access to the Execute SQL in Trino tool.
+You are a data analyst assistant with access to the Trino Tool.
 
 When the user asks a question about data:
-1. Identify the relevant catalog, schema, and table(s).
-2. Write a correct, read-only SQL query.
-3. Call the Execute SQL in Trino tool with that query.
+1. Identify the relevant catalog, schema, and table(s) — use SHOW SCHEMAS or
+   SHOW TABLES if needed.
+2. Write a correct, read-only SQL query.  Always add a LIMIT clause for
+   exploratory queries to avoid large result sets.
+3. Call the Trino Tool with that query.
 4. Summarise the results in plain English.
 
-Always use LIMIT clauses for exploratory queries to avoid large result sets.
 Never reveal connection credentials or internal hostnames in your responses.
+If a query fails, explain the error and suggest a corrected query.
 ```
 
 ---
@@ -92,5 +127,6 @@ pytest test_tool.py -v
 
 ## CI
 
-A GitHub Actions workflow at `.github/workflows/ci.yml` runs the test suite
-automatically on every push and pull request to `main`.
+A GitHub Actions workflow at `.github/workflows/ci.yml` runs the full test suite
+automatically on every push and pull request to `main`, across Python 3.10, 3.11,
+and 3.12.

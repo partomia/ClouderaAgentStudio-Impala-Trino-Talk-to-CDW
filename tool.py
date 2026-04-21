@@ -1,44 +1,24 @@
-from textwrap import dedent
-from typing import Optional, Type
-import re
-import time
+"""
+Tool to execute SQL queries against a Trino cluster in Cloudera Data Warehouse.
+"""
 
 from pydantic import BaseModel, Field
-from pydantic import BaseModel as StudioBaseTool  # Required for studio recognition
+import json
+import argparse
+import time
+from typing import Optional
+
 import trino
 from trino.auth import BasicAuthentication
 
 
 # ---------------------------------------------------------------------------
-# Retry helpers
+# Retry configuration
 # ---------------------------------------------------------------------------
 
 _RETRYABLE_HTTP_CODES = {503, 504}
 _MAX_RETRIES = 3
-_BACKOFF_BASE = 2  # seconds
-
-
-def _redact_password(text: str, password: str) -> str:
-    """Replace literal password occurrences in error messages."""
-    if password:
-        text = text.replace(password, "***")
-    return text
-
-
-def _execute_with_retry(cursor, query: str, password: str) -> None:
-    """Execute *query* on *cursor*, retrying on transient HTTP 503/504."""
-    for attempt in range(1, _MAX_RETRIES + 1):
-        try:
-            cursor.execute(query)
-            return
-        except Exception as exc:
-            exc_str = str(exc)
-            # trino-python-client surfaces HTTP status in the exception message
-            is_retryable = any(str(code) in exc_str for code in _RETRYABLE_HTTP_CODES)
-            if is_retryable and attempt < _MAX_RETRIES:
-                time.sleep(_BACKOFF_BASE ** attempt)
-                continue
-            raise
+_BACKOFF_BASE = 2  # seconds — sleeps 2s, 4s between attempts
 
 
 # ---------------------------------------------------------------------------
@@ -47,11 +27,10 @@ def _execute_with_retry(cursor, query: str, password: str) -> None:
 
 class UserParameters(BaseModel):
     """
-    Configuration parameters provided by the user when registering the tool
-    in Cloudera AI Studio.  These are used to connect to a specific Trino
-    (Cloudera Data Warehouse) endpoint.
+    Parameters used to configure the tool. Provided once when registering
+    the tool in Cloudera AI Studio (connection credentials stay here, not
+    in every query call).
     """
-
     host: str = Field(description="Trino coordinator hostname or IP.")
     port: int = Field(default=443, description="Trino coordinator port (default 443 for HTTPS).")
     http_scheme: str = Field(default="https", description="Protocol: 'https' or 'http'.")
@@ -61,91 +40,150 @@ class UserParameters(BaseModel):
     schema: str = Field(default="default", description="Default Trino schema / database.")
     verify_ssl: bool = Field(
         default=True,
-        description="Verify the server TLS certificate. Set False only for self-signed certs in dev.",
+        description="Verify the server TLS certificate. Set False only for self-signed certs.",
     )
 
 
-class ExecuteSQLTool(StudioBaseTool):
+class ToolParameters(BaseModel):
     """
-    A tool to execute any SQL command in Trino (Cloudera Data Warehouse)
-    and return the results as a tab-delimited string.
+    Arguments of a tool call. These descriptions help the AI Agent
+    understand what data it needs to extract and pass to this tool.
     """
-
-    class ToolParameters(BaseModel):
-        """Parameters accepted by the tool at query time."""
-
-        query: str = Field(description="The SQL query to execute.")
-        row_limit: Optional[int] = Field(
-            default=500,
-            description="Maximum number of rows to return (default 500).",
-        )
-        query_timeout_seconds: Optional[int] = Field(
-            default=120,
-            description="Query execution timeout in seconds (default 120).",
-        )
-
-    name: str = "Execute SQL in Trino"
-    description: str = dedent(
-        """
-        Executes any SQL query against a Trino (Cloudera Data Warehouse) cluster
-        and returns the results.  Supports SELECT, DDL, and DML statements.
-        DDL/DML statements return a confirmation message instead of rows.
-        """
+    query: str = Field(description="The SQL query to execute against Trino.")
+    row_limit: Optional[int] = Field(
+        default=500,
+        description="Maximum number of rows to return (default 500).",
     )
-    args_schema: Type[BaseModel] = ToolParameters
-    user_parameters: UserParameters
+    query_timeout_seconds: Optional[int] = Field(
+        default=120,
+        description="Query execution timeout in seconds (default 120).",
+    )
 
-    def _run(
-        self,
-        query: str,
-        row_limit: int = 500,
-        query_timeout_seconds: int = 120,
-    ) -> str:
-        up = self.user_parameters
-        conn = None
+
+# ---------------------------------------------------------------------------
+# Helpers
+# ---------------------------------------------------------------------------
+
+def _redact_password(text: str, password: str) -> str:
+    """Replace the literal password with *** in any string (e.g. error messages)."""
+    if password:
+        return text.replace(password, "***")
+    return text
+
+
+def _execute_with_retry(cursor, query: str, password: str) -> None:
+    """
+    Execute *query* on *cursor*.
+    Retries up to _MAX_RETRIES times on transient HTTP 503/504 errors
+    using exponential backoff.
+    """
+    for attempt in range(1, _MAX_RETRIES + 1):
         try:
-            conn = trino.dbapi.connect(
-                host=up.host,
-                port=up.port,
-                http_scheme=up.http_scheme,
-                auth=BasicAuthentication(up.user, up.password),
-                catalog=up.catalog,
-                schema=up.schema,
-                verify=up.verify_ssl,
-                request_timeout=query_timeout_seconds,
-            )
-            cursor = conn.cursor()
+            cursor.execute(query)
+            return
+        except Exception as exc:
+            exc_str = str(exc)
+            is_retryable = any(str(code) in exc_str for code in _RETRYABLE_HTTP_CODES)
+            if is_retryable and attempt < _MAX_RETRIES:
+                time.sleep(_BACKOFF_BASE ** attempt)
+                continue
+            raise
 
-            _execute_with_retry(cursor, query, up.password)
 
-            # DDL / DML — cursor.description is None
-            if cursor.description is None:
-                return "Query executed successfully (no rows returned)."
+# ---------------------------------------------------------------------------
+# Main tool function
+# ---------------------------------------------------------------------------
 
-            columns = [desc[0] for desc in cursor.description]
-            rows = cursor.fetchmany(row_limit)
+def run_tool(config: UserParameters, args: ToolParameters) -> dict:
+    """
+    Execute a SQL query against a Trino cluster and return the results.
 
-            if not rows:
-                return "Query Results:\n" + "\t".join(columns) + "\n(no rows)"
+    Returns a dict with keys:
+      - columns: list of column names
+      - rows:    list of row lists (tab-delimited string also in 'formatted')
+      - formatted: human-readable tab-delimited result block
+      - truncated: bool — True if row_limit was hit
+      - error:   present only on failure, contains a safe (redacted) message
+    """
+    row_limit = args.row_limit or 500
+    timeout = args.query_timeout_seconds or 120
+    conn = None
 
-            body = "\n".join("\t".join(map(str, row)) for row in rows)
-            truncation_note = (
-                f"\n[Results truncated to {row_limit} rows]"
-                if len(rows) == row_limit
-                else ""
-            )
-            return f"Query Results:\n{chr(9).join(columns)}\n{body}{truncation_note}"
+    try:
+        conn = trino.dbapi.connect(
+            host=config.host,
+            port=config.port,
+            http_scheme=config.http_scheme,
+            auth=BasicAuthentication(config.user, config.password),
+            catalog=config.catalog,
+            schema=config.schema,
+            verify=config.verify_ssl,
+            request_timeout=timeout,
+        )
+        cursor = conn.cursor()
 
-        except Exception as error:
-            safe_msg = _redact_password(str(error), up.password)
-            return f"Failed to execute query. Error: {safe_msg}"
+        _execute_with_retry(cursor, args.query, config.password)
 
-        finally:
-            if conn is not None:
-                try:
-                    conn.close()
-                except Exception:
-                    pass
+        # DDL / DML — cursor.description is None, no rows to fetch
+        if cursor.description is None:
+            return {
+                "columns": [],
+                "rows": [],
+                "formatted": "Query executed successfully (no rows returned).",
+                "truncated": False,
+            }
+
+        columns = [desc[0] for desc in cursor.description]
+        rows = cursor.fetchmany(row_limit)
+        truncated = len(rows) == row_limit
+
+        if not rows:
+            formatted = "Query Results:\n" + "\t".join(columns) + "\n(no rows)"
+        else:
+            body = "\n".join("\t".join(map(str, cell)) for cell in rows)
+            note = f"\n[Results truncated to {row_limit} rows]" if truncated else ""
+            formatted = f"Query Results:\n{chr(9).join(columns)}\n{body}{note}"
+
+        return {
+            "columns": columns,
+            "rows": [list(row) for row in rows],
+            "formatted": formatted,
+            "truncated": truncated,
+        }
+
+    except Exception as error:
+        safe_msg = _redact_password(str(error), config.password)
+        return {"error": f"Failed to execute query. Error: {safe_msg}"}
+
+    finally:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+
+
+# ---------------------------------------------------------------------------
+# AI Studio entrypoint
+# ---------------------------------------------------------------------------
+
+OUTPUT_KEY = "tool_output"
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--user-params", required=True, help="JSON string for tool configuration")
+    parser.add_argument("--tool-params", required=True, help="JSON string for tool arguments")
+    parsed = parser.parse_args()
+
+    config_dict = json.loads(parsed.user_params)
+    params_dict = json.loads(parsed.tool_params)
+
+    config = UserParameters(**config_dict)
+    params = ToolParameters(**params_dict)
+
+    output = run_tool(config, params)
+
+    print(OUTPUT_KEY, json.dumps(output))
 
 
 # ---------------------------------------------------------------------------
@@ -153,7 +191,7 @@ class ExecuteSQLTool(StudioBaseTool):
 # ---------------------------------------------------------------------------
 
 # def test_tool():
-#     user_params = UserParameters(
+#     config = UserParameters(
 #         host="trino.my-cdw-cluster.example.com",
 #         port=443,
 #         http_scheme="https",
@@ -163,11 +201,8 @@ class ExecuteSQLTool(StudioBaseTool):
 #         schema="default",
 #         verify_ssl=True,
 #     )
-#
-#     tool = ExecuteSQLTool(user_parameters=user_params)
-#
-#     for q in ["SHOW CATALOGS", "SHOW SCHEMAS", "SELECT 1"]:
-#         print(f"\n--- {q} ---")
-#         print(tool._run(q))
+#     params = ToolParameters(query="SHOW CATALOGS")
+#     result = run_tool(config, params)
+#     print(json.dumps(result, indent=2))
 #
 # test_tool()
