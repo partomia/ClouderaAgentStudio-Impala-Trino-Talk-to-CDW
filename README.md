@@ -57,9 +57,34 @@ template** that wires this Trino tool into a multi-agent pipeline.
 1. Open **AI Studio → Workflows → Import Template**.
 2. Upload `workflow_template_3w8v4hio.zip`.
 3. Studio will create the workflow with all agents and task wired up.
-4. For each agent that uses the **Trino Tool**, set the tool's **User Parameters**
-   (see table below).
+4. Fill in the **User Parameters** for each tool using the reference values below.
 5. Click **Publish** and start a conversation.
+
+### go01 Demo Environment — Connection Reference
+
+**Impala Agent (CDW Query v2 / CDW Schema v2 tools)**
+
+| Parameter | Value |
+|-----------|-------|
+| `workload_user` | `rsingh` |
+| `workload_pass` | *(your CDP workload password)* |
+| `hive_cai_data_connection_name` | `default-impala-aws` |
+| `default_database` | `default` |
+
+**Trino Agent (Trino Tool)**
+
+| Parameter | Value |
+|-----------|-------|
+| `host` | `default-trino-aws.dw-go01-demo-aws.ylcu-atmi.cloudera.site` |
+| `port` | `443` |
+| `http_scheme` | `https` |
+| `user` | `rsingh` |
+| `password` | *(your CDP workload password)* |
+| `catalog` | `go01-aw-dl-default` |
+| `schema` | `default` |
+| `verify_ssl` | `True` |
+
+> CDP workload password is set at **CDP Console → your account icon → Profile → Set Workload Password**.
 
 ### Sample conversation starter
 
