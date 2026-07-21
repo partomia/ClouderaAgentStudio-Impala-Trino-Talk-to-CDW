@@ -1,0 +1,11 @@
+# Google OAuth secrets - never commit these
+credentials.json
+token.json
+
+# Saved report drafts
+reports/
+
+__pycache__/
+*.pyc
+.venv/
+venv/
