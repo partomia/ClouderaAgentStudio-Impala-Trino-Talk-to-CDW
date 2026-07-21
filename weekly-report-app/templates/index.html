@@ -1,0 +1,274 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Weekly Report Builder</title>
+<style>
+  :root { --accent: #f96702; --border: #d9d9d9; --bg: #f7f7f5; }
+  * { box-sizing: border-box; }
+  body { font-family: -apple-system, "Segoe UI", Roboto, sans-serif; margin: 0;
+         background: var(--bg); color: #222; }
+  .wrap { max-width: 900px; margin: 0 auto; padding: 24px 16px 80px; }
+  h1 { font-size: 1.5rem; }
+  h2 { font-size: 1.1rem; margin: 28px 0 8px; border-bottom: 2px solid var(--accent);
+       padding-bottom: 4px; }
+  label { display: block; font-size: 0.8rem; font-weight: 600; margin: 10px 0 3px;
+          color: #555; }
+  input[type=text], input[type=number], input[type=date], textarea, select {
+    width: 100%; padding: 8px; border: 1px solid var(--border); border-radius: 6px;
+    font: inherit; background: #fff; }
+  textarea { min-height: 64px; resize: vertical; }
+  .row { display: flex; gap: 12px; flex-wrap: wrap; }
+  .row > div { flex: 1; min-width: 180px; }
+  button { font: inherit; padding: 8px 16px; border-radius: 6px; border: 1px solid var(--border);
+           background: #fff; cursor: pointer; }
+  button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
+  button:hover { filter: brightness(0.95); }
+  .card { background: #fff; border: 1px solid var(--border); border-radius: 8px;
+          padding: 14px; margin: 12px 0; }
+  .card .head { display: flex; justify-content: space-between; align-items: center; }
+  .muted { color: #777; font-size: 0.85rem; }
+  #events { max-height: 300px; overflow-y: auto; border: 1px solid var(--border);
+            border-radius: 6px; background: #fff; padding: 6px; margin-top: 8px; }
+  .event { display: flex; gap: 8px; align-items: baseline; padding: 4px 6px;
+           border-bottom: 1px solid #eee; font-size: 0.9rem; }
+  .event:last-child { border-bottom: none; }
+  #output { white-space: pre-wrap; background: #fff; border: 1px solid var(--border);
+            border-radius: 8px; padding: 16px; font-family: inherit; }
+  .toolbar { display: flex; gap: 10px; margin: 16px 0; flex-wrap: wrap; }
+  .error { color: #b00020; font-size: 0.85rem; margin-top: 6px; }
+  .ok { color: #0a7d33; font-size: 0.85rem; margin-top: 6px; }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <h1>Weekly Report Builder</h1>
+
+  <h2>Header</h2>
+  <div class="row">
+    <div><label>Name</label><input type="text" id="name" value="Ravi"></div>
+    <div><label>Location</label><input type="text" id="location" value="Bengaluru, India"></div>
+  </div>
+  <div class="row">
+    <div><label>Week start</label><input type="date" id="week_start"></div>
+    <div><label>Week end</label><input type="date" id="week_end"></div>
+    <div><label>Report Date (as printed)</label><input type="text" id="date_range" placeholder="Jul 5 - Jul 10"></div>
+  </div>
+
+  <h2>Customer Meetings</h2>
+  <div class="toolbar">
+    <button id="fetch_cal">Fetch from Google Calendar</button>
+    <span class="muted">Tick the events that count as customer interactions — the count updates automatically. You can also type the count directly.</span>
+  </div>
+  <div id="cal_msg"></div>
+  <div id="events" hidden></div>
+  <label>Number of 1:1 or group interactions with customers</label>
+  <input type="number" id="meeting_count" value="0" min="0" style="max-width:140px">
+
+  <h2>Accounts</h2>
+  <div id="accounts"></div>
+  <button id="add_account">+ Add account</button>
+
+  <h2>Other Sections</h2>
+  <p class="muted">One entry per line. Leave blank to print the default “None … during this period.”</p>
+  <div id="other_sections"></div>
+
+  <div class="toolbar">
+    <button id="save" >Save Draft</button>
+    <button id="generate" class="primary">Generate Report</button>
+    <span id="save_msg"></span>
+  </div>
+
+  <div id="result" hidden>
+    <h2>Report</h2>
+    <div class="toolbar">
+      <button id="copy">Copy to clipboard</button>
+      <button id="download">Download .txt</button>
+    </div>
+    <div id="output"></div>
+  </div>
+</div>
+
+<script>
+const OTHER_SECTIONS = [
+  ["demo", "Demo"],
+  ["pocs", "POCs"],
+  ["hol", "Hands-On Labs (HOL)"],
+  ["tech_wins", "Tech Wins"],
+  ["ps_attachment", "Professional Services Attachment"],
+  ["support", "Customer Support Efforts"],
+  ["product_gaps", "Product Gaps / Escalations"],
+];
+
+const $ = (id) => document.getElementById(id);
+
+// ---- header dates ----
+function fmtShort(dateStr) {
+  if (!dateStr) return "";
+  const d = new Date(dateStr + "T00:00:00");
+  return d.toLocaleDateString("en-US", { month: "short", day: "numeric" });
+}
+function defaultWeek() {
+  // Monday..Friday of the current week
+  const now = new Date();
+  const monday = new Date(now);
+  monday.setDate(now.getDate() - ((now.getDay() + 6) % 7));
+  const friday = new Date(monday);
+  friday.setDate(monday.getDate() + 4);
+  const iso = (d) => d.toISOString().slice(0, 10);
+  $("week_start").value = iso(monday);
+  $("week_end").value = iso(friday);
+  updateRange();
+}
+function updateRange() {
+  const s = fmtShort($("week_start").value), e = fmtShort($("week_end").value);
+  if (s && e) $("date_range").value = `${s} - ${e}`;
+}
+$("week_start").addEventListener("change", () => { updateRange(); loadDraft(); });
+$("week_end").addEventListener("change", () => { updateRange(); loadDraft(); });
+
+// ---- accounts ----
+function accountCard(data = {}) {
+  const div = document.createElement("div");
+  div.className = "card account";
+  div.innerHTML = `
+    <div class="head"><strong>Account</strong>
+      <button type="button" class="remove">Remove</button></div>
+    <div class="row">
+      <div><label>Customer</label><input type="text" class="customer" placeholder="IndianBank"></div>
+      <div><label>Pre-Sales Stage</label><input type="text" class="stage" placeholder="Technical Validation In Progress"></div>
+      <div><label>Extra header note (optional)</label><input type="text" class="stage_note" placeholder="RFP submission preparation in progress"></div>
+    </div>
+    <label>Use Case &amp; Infra</label><textarea class="use_case"></textarea>
+    <label>Key Summary &amp; Next Steps</label><textarea class="summary"></textarea>
+    <label>Next step</label><textarea class="next_step"></textarea>
+    <label>Rank &amp; Risk (e.g. "Yellow. Active and progressing.")</label>
+    <textarea class="rank_risk"></textarea>`;
+  div.querySelector(".remove").onclick = () => div.remove();
+  for (const key of ["customer","stage","stage_note","use_case","summary","next_step","rank_risk"]) {
+    if (data[key]) div.querySelector("." + key).value = data[key];
+  }
+  $("accounts").appendChild(div);
+}
+$("add_account").onclick = () => accountCard();
+
+// ---- other sections ----
+for (const [key, title] of OTHER_SECTIONS) {
+  const div = document.createElement("div");
+  div.innerHTML = `<label>${title}</label><textarea id="sec_${key}" placeholder="None during this period"></textarea>`;
+  $("other_sections").appendChild(div);
+}
+
+// ---- calendar ----
+$("fetch_cal").onclick = async () => {
+  $("cal_msg").innerHTML = '<span class="muted">Fetching… (a Google sign-in window may open in your browser the first time)</span>';
+  try {
+    const r = await fetch(`/api/events?start=${$("week_start").value}&end=${$("week_end").value}`);
+    const data = await r.json();
+    if (!r.ok) throw new Error(data.error || "fetch failed");
+    renderEvents(data.events);
+    $("cal_msg").innerHTML = `<span class="ok">${data.events.length} events fetched.</span>`;
+  } catch (e) {
+    $("cal_msg").innerHTML = `<div class="error">${e.message}</div>`;
+  }
+};
+function renderEvents(events) {
+  const box = $("events");
+  box.innerHTML = "";
+  box.hidden = false;
+  for (const ev of events) {
+    const row = document.createElement("div");
+    row.className = "event";
+    // pre-check timed meetings with other attendees that you didn't decline
+    const checked = !ev.all_day && !ev.declined && ev.attendee_count >= 2;
+    const when = ev.all_day ? ev.start : new Date(ev.start).toLocaleString(
+      "en-US", { weekday: "short", month: "short", day: "numeric", hour: "numeric", minute: "2-digit" });
+    row.innerHTML = `<input type="checkbox" ${checked ? "checked" : ""}>
+      <span>${ev.summary}</span>
+      <span class="muted">${when}${ev.attendee_count ? " · " + ev.attendee_count + " attendees" : ""}${ev.declined ? " · declined" : ""}</span>`;
+    row.querySelector("input").addEventListener("change", updateCount);
+    box.appendChild(row);
+  }
+  updateCount();
+}
+function updateCount() {
+  const boxes = document.querySelectorAll("#events input[type=checkbox]");
+  if (boxes.length) {
+    $("meeting_count").value =
+      [...boxes].filter((b) => b.checked).length;
+  }
+}
+
+// ---- collect / save / render ----
+function collect() {
+  const data = {
+    name: $("name").value,
+    location: $("location").value,
+    week_start: $("week_start").value,
+    week_end: $("week_end").value,
+    date_range: $("date_range").value,
+    meeting_count: parseInt($("meeting_count").value || "0", 10),
+    accounts: [...document.querySelectorAll(".account")].map((card) => {
+      const get = (cls) => card.querySelector("." + cls).value;
+      return {
+        customer: get("customer"), stage: get("stage"), stage_note: get("stage_note"),
+        use_case: get("use_case"), summary: get("summary"),
+        next_step: get("next_step"), rank_risk: get("rank_risk"),
+      };
+    }),
+  };
+  for (const [key] of OTHER_SECTIONS) {
+    data[key] = $("sec_" + key).value.split("\n").filter((l) => l.trim());
+  }
+  return data;
+}
+function populate(d) {
+  $("name").value = d.name || "Ravi";
+  $("location").value = d.location || "Bengaluru, India";
+  $("date_range").value = d.date_range || "";
+  $("meeting_count").value = d.meeting_count || 0;
+  $("accounts").innerHTML = "";
+  (d.accounts || []).forEach(accountCard);
+  for (const [key] of OTHER_SECTIONS) {
+    $("sec_" + key).value = (d[key] || []).join("\n");
+  }
+}
+async function loadDraft() {
+  const s = $("week_start").value, e = $("week_end").value;
+  if (!s || !e) return;
+  const r = await fetch(`/api/draft?start=${s}&end=${e}`);
+  const data = await r.json();
+  if (data.draft) populate(data.draft);
+}
+$("save").onclick = async () => {
+  const r = await fetch("/api/draft", { method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(collect()) });
+  $("save_msg").innerHTML = r.ok ? '<span class="ok">Draft saved.</span>'
+                                 : '<span class="error">Save failed.</span>';
+};
+$("generate").onclick = async () => {
+  const r = await fetch("/api/render", { method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(collect()) });
+  const data = await r.json();
+  $("result").hidden = false;
+  $("output").textContent = data.report;
+  $("result").scrollIntoView({ behavior: "smooth" });
+};
+$("copy").onclick = () => navigator.clipboard.writeText($("output").textContent);
+$("download").onclick = () => {
+  const blob = new Blob([$("output").textContent], { type: "text/plain" });
+  const a = document.createElement("a");
+  a.href = URL.createObjectURL(blob);
+  a.download = `weekly-report_${$("week_start").value}_${$("week_end").value}.txt`;
+  a.click();
+};
+
+defaultWeek();
+accountCard();
+loadDraft();
+</script>
+</body>
+</html>
